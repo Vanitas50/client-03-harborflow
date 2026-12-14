@@ -1,5 +1,8 @@
-"""HarborFlow HF-V1 core domain service and in-memory store."""
+"""HarborFlow HF-V1 core domain service, CSV/JSONL loaders, and in-memory store."""
+import csv
+import json
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 import re
 
@@ -236,10 +239,10 @@ class HarborFlowStore:
                 'note': note
             }
             
-            key = (customer_id, order_id, event_id)
+            # Rule 2: event_id is unique within customer_id
+            key = (customer_id, event_id)
             if key in self.events:
                 existing = self.events[key]
-                # Compare normalized content
                 existing_normalized = {
                     'customer_id': existing['customer_id'],
                     'order_id': existing['order_id'],
@@ -278,11 +281,11 @@ class HarborFlowStore:
         for (cid, oid), order in self.orders.items():
             if cid == customer_id:
                 events_for_order = [
-                    ev for key, ev in self.events.items()
-                    if key[0] == cid and key[1] == oid
+                    ev for ev in self.events.values()
+                    if ev['customer_id'] == cid and ev['order_id'] == oid
                 ]
                 
-                # Sort events by time then event_id
+                # Sort events by (event_time, event_id) per Rule 4
                 events_for_order.sort(key=lambda e: (e['event_time'], e['event_id']))
                 
                 if not events_for_order:
@@ -291,12 +294,8 @@ class HarborFlowStore:
                 else:
                     latest_event = events_for_order[-1]
                     current_status = latest_event['status']
-                    # Find latest non-null eta in event_time order (not max timestamp)
-                    etas = [ev['eta'] for ev in events_for_order if ev.get('eta')]
-                    if etas:
-                        latest_eta = etas[-1]
-                    else:
-                        latest_eta = order['planned_delivery_at']
+                    # Rule 5: ETA of the effective (latest) event if present, otherwise planned_delivery_at
+                    latest_eta = latest_event.get('eta') or order['planned_delivery_at']
                 
                 result.append({
                     'customer_id': customer_id,
@@ -446,4 +445,20 @@ class HarborFlowStore:
         result = [d for d in self.decisions if d['customer_id'] == customer_id]
         result.sort(key=lambda d: d['audit_id'])
         return result
-    
+
+
+def load_orders_csv(csv_path: Path | str) -> List[Dict[str, str]]:
+    """Parse UTF-8 HarborFlow orders CSV into normalized batch JSON dicts without modifying source file."""
+    with open(Path(csv_path), 'r', encoding='utf-8', newline='') as f:
+        return [dict(row) for row in csv.DictReader(f)]
+
+
+def load_events_jsonl(jsonl_path: Path | str) -> List[Any]:
+    """Parse UTF-8 HarborFlow carrier events JSONL into list of records without modifying source file."""
+    records: List[Any] = []
+    with open(Path(jsonl_path), 'r', encoding='utf-8') as f:
+        for line in f:
+            stripped = line.strip()
+            if stripped:
+                records.append(json.loads(stripped))
+    return records

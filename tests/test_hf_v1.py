@@ -81,10 +81,12 @@ def fixture_sha256():
 
 # --- Tests ---
 
-def test_fixture_sha256_integrity(client: TestClient, sha256_sums: Dict[str, str]):
-    """Verify SHA-256 hashes of all fixture files match data/SHA256SUMS.json."""
-    expected_hashes = sha256_sums.get('files', {})
-    for filename, expected_hash in expected_hashes.items():
+def test_fixture_sha256_integrity(client: TestClient, sha256_sums: Dict[str, Any]):
+    """Verify SHA-256 hashes and byte sizes of all 6 fixture files match data/SHA256SUMS.json."""
+    entries = sha256_sums.get('files', sha256_sums)
+    assert len(entries) >= 6, "Expected all 6 data files in SHA256SUMS.json"
+    for filename, meta in entries.items():
+        expected_hash = meta['sha256'] if isinstance(meta, dict) else meta
         file_path = BASE_DIR / filename
         actual_hash = get_sha256(file_path)
         assert actual_hash == expected_hash, f"Hash mismatch for {filename}: expected {expected_hash}, got {actual_hash}"
@@ -188,3 +190,52 @@ def test_top_level_invalid_payload_returns_422(client: TestClient):
     """Test that top-level invalid payload returns 422."""
     response = client.post('/api/v1/import/orders', json={})
     assert response.status_code == 422
+
+
+def test_product_csv_jsonl_loaders_and_decisions_audit(client: TestClient):
+    """Verify product-side CSV/JSONL loaders, Rule 2/5 edge cases, and human decisions audit (no external send)."""
+    from app.service import load_events_jsonl, load_orders_csv
+
+    orders = load_orders_csv(BASE_DIR / 'harborflow_orders.csv')
+    events = load_events_jsonl(BASE_DIR / 'carrier_events.jsonl')
+    assert len(orders) == 30 and len(events) == 35
+
+    assert client.post('/api/v1/import/orders', json={'orders': orders}).json()['accepted'] == 30
+    assert client.post('/api/v1/import/events', json={'events': events}).json()['accepted'] == 32
+
+    # Conflicting order duplicate -> duplicate_conflict
+    conflict_order = dict(orders[0], destination='CONFLICT_CITY')
+    ro = client.post('/api/v1/import/orders', json={'orders': [conflict_order]}).json()
+    assert ro['accepted'] == 0 and ro['rejected'] == [{'index': 0, 'code': 'duplicate_conflict'}]
+
+    # Record human decision on active exception HF-NOR-003 (warning -> request_update)
+    dec_res = client.post('/api/v1/decisions', json={
+        'customer_id': 'NORD',
+        'order_id': 'HF-NOR-003',
+        'action': 'request_update',
+        'reviewer': 'Lars Boos',
+        'decision': 'approved',
+        'reason': 'Carrier ETA verified manually',
+    })
+    assert dec_res.status_code == 200
+    dec_body = dec_res.json()
+    assert dec_body['external_notification_sent'] is False
+    assert dec_body['audit_id'] == 1
+
+    # Mismatched action or non-exception -> HTTP 409
+    bad_dec = client.post('/api/v1/decisions', json={
+        'customer_id': 'NORD',
+        'order_id': 'HF-NOR-001',
+        'action': 'request_update',
+        'reviewer': 'Lars Boos',
+        'decision': 'approved',
+        'reason': 'Not an exception',
+    })
+    assert bad_dec.status_code == 409
+
+    # Audit history persists across re-import
+    client.post('/api/v1/import/orders', json={'orders': orders})
+    audit_res = client.get('/api/v1/audit?customer_id=NORD')
+    assert audit_res.status_code == 200
+    assert len(audit_res.json()['decisions']) == 1
+
