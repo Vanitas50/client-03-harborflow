@@ -170,9 +170,11 @@ def test_hf_v1_exceptions_match_expected(client: TestClient, expected_output: Di
 
 def test_invalid_and_cross_customer_events_rejected(client: TestClient, invalid_events_data: List[Dict]):
     """Test that invalid events are rejected and do not corrupt existing data."""
-    # Import some valid orders first to have a baseline
+    # Import valid orders and valid events first so duplicate_conflict (EV-NOR-002-B) is also verified
     orders_for_import = load_fixture('harborflow_orders.csv')
+    events_for_import = load_fixture('carrier_events.jsonl')
     client.post('/api/v1/import/orders', json={"orders": orders_for_import})
+    client.post('/api/v1/import/events', json={"events": events_for_import})
     
     # Import invalid events
     payload = {"events": invalid_events_data}
